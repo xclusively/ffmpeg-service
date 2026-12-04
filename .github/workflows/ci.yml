@@ -1,10 +1,10 @@
 name: CI/CD Pipeline
 
-# Only PRs into dev (plus manual runs). Unit tests are NOT here: they run in Jenkins on every
+# PRs into dev and main (plus manual runs). Unit tests are NOT here: they run in Jenkins on every
 # dev build (GitHub Actions minutes limit).
 on:
   pull_request:
-    branches: ['dev']
+    branches: ['dev', 'main']
     paths-ignore: ['**/*.md']
   workflow_dispatch:
 
@@ -40,7 +40,7 @@ jobs:
       - name: Run Formatter Check
         run: npm run format:dry-run
 
-  # PRs into dev + manual runs, in parallel with lint. Advisory only.
+  # PRs into dev and main + manual runs, in parallel with lint. Advisory only.
   audit:
     name: Security Audit
     runs-on: ubuntu-latest
