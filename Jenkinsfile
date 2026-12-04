@@ -80,10 +80,12 @@ def notifyFailure(String desc) {
                 echo "Failure mail (Graph): ${code}"
                 sent = (code == '202')
             }
+        } else {
+            echo "Failure mail: Graph skipped (missing Jenkins global env:${env.GRAPH_TENANT_ID ? '' : ' GRAPH_TENANT_ID'}${env.CI_MAIL_SENDER ? '' : ' CI_MAIL_SENDER'}) - trying emailext"
         }
         if (sent) { return }
         emailext(to: to, subject: subject, body: body, mimeType: 'text/html')
-        echo 'Failure mail (emailext) sent'
+        echo 'Failure mail (emailext) handed to the Jenkins mailer - an SMTP error above means it was NOT delivered'
     } catch (e) {
         echo "Failure mail skipped: ${e.message}"
     }
