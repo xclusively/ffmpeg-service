@@ -32,6 +32,63 @@ def ghStatus(String state, String desc) {
     }
 }
 
+// Failure e-mail: one mail per failed build (tests, build, deploy) so a red run is noticed without
+// watching GitHub. Recipients come from the Jenkins global env CI_ALERT_EMAIL (comma-separated);
+// unset => skipped. Transport, first that is configured wins:
+//   1. Microsoft Graph (same Entra app as auth-service): global env GRAPH_TENANT_ID + CI_MAIL_SENDER,
+//      credential 'ci-mail-graph' (Username = app client id, Password = client secret).
+//   2. Email Extension plugin (emailext) using the SMTP server set in Manage Jenkins -> System.
+// Never fails the build: any error here is logged and ignored.
+def notifyFailure(String desc) {
+    try {
+        def to = (env.CI_ALERT_EMAIL ?: '').trim()
+        if (!to) { echo 'Failure mail skipped: CI_ALERT_EMAIL not set'; return }
+        def repo = (env.GIT_URL ?: '').replaceFirst(/^.*github\.com[:\/]/, '').replaceFirst(/\.git$/, '') ?: env.SERVICE_NAME
+        def where = env.CHANGE_ID ? "PR #${env.CHANGE_ID} (${env.CHANGE_BRANCH ?: env.BRANCH_NAME})" : (env.BRANCH_NAME ?: '?')
+        def subject = "❌ Jenkins FAILED: ${repo} - ${where} at ${env.LAST_STAGE ?: 'start'}"
+        def esc = { String s -> (s ?: '').replace('&', '&amp;').replace('<', '&lt;').replace('>', '&gt;') }
+        def body = """<h3 style="color:#c0392b">${esc(repo)} build failed</h3>
+<table cellpadding="4">
+<tr><td><b>Where</b></td><td>${esc(where)} (${esc(env.DEPLOY_ENV)})</td></tr>
+<tr><td><b>Failed stage</b></td><td>${esc(env.LAST_STAGE ?: 'start')}</td></tr>
+<tr><td><b>Tests</b></td><td>${esc(env.TEST_SUMMARY ?: 'n/a')}</td></tr>
+<tr><td><b>Commit</b></td><td>${esc((env.GIT_COMMIT ?: '').take(7))}</td></tr>
+<tr><td><b>Status</b></td><td>${esc(desc)}</td></tr>
+</table>
+<p><a href="${env.BUILD_URL}console">Open console log</a> &middot; <a href="${env.BUILD_URL}">Build #${env.BUILD_NUMBER}</a></p>"""
+
+        def sent = false
+        if (env.GRAPH_TENANT_ID && env.CI_MAIL_SENDER) {
+            def rcpts = to.split(',').collect { it.trim() }.findAll { it }.collect { [emailAddress: [address: it]] }
+            writeFile file: '.ci-mail.json', text: groovy.json.JsonOutput.toJson([
+                message: [subject: subject, body: [contentType: 'HTML', content: body], toRecipients: rcpts],
+                saveToSentItems: false,
+            ])
+            withCredentials([usernamePassword(credentialsId: 'ci-mail-graph', usernameVariable: 'G_ID', passwordVariable: 'G_SECRET')]) {
+                def code = sh(returnStdout: true, label: 'Failure mail (Graph)', script: '''
+                    set +x
+                    TOKEN=$(curl -sS --max-time 15 -X POST "https://login.microsoftonline.com/$GRAPH_TENANT_ID/oauth2/v2.0/token" \
+                        --data-urlencode "client_id=$G_ID" --data-urlencode "client_secret=$G_SECRET" \
+                        --data-urlencode "scope=https://graph.microsoft.com/.default" --data-urlencode "grant_type=client_credentials" \
+                        | sed -n 's/.*"access_token":"\\([^"]*\\)".*/\\1/p')
+                    if [ -z "$TOKEN" ]; then echo token-failed; rm -f .ci-mail.json; exit 0; fi
+                    curl -sS --max-time 15 -o /dev/null -w '%{http_code}' -X POST \
+                        -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' \
+                        --data @.ci-mail.json "https://graph.microsoft.com/v1.0/users/$CI_MAIL_SENDER/sendMail" || true
+                    rm -f .ci-mail.json
+                ''').trim()
+                echo "Failure mail (Graph): ${code}"
+                sent = (code == '202')
+            }
+        }
+        if (sent) { return }
+        emailext(to: to, subject: subject, body: body, mimeType: 'text/html')
+        echo 'Failure mail (emailext) sent'
+    } catch (e) {
+        echo "Failure mail skipped: ${e.message}"
+    }
+}
+
 pipeline {
     agent any
     
@@ -267,6 +324,7 @@ pipeline {
                 def t = env.TEST_SUMMARY ? " | ${env.TEST_SUMMARY}" : ''
                 def kept = env.CHANGE_ID ? '' : ' - old container kept/restored'
                 ghStatus('failure', "${env.CHANGE_ID ? 'PR' : env.DEPLOY_ENV} FAILED at ${env.LAST_STAGE ?: 'start'}${t}${kept}")
+                notifyFailure("${env.CHANGE_ID ? 'PR' : env.DEPLOY_ENV} FAILED at ${env.LAST_STAGE ?: 'start'}${t}${kept}")
                 if (env.CHANGE_ID) {
                     echo 'PR build: nothing to roll back'
                     return
