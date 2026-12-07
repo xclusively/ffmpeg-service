@@ -106,6 +106,14 @@ pipeline {
         DEPLOY_ENV   = "${env.BRANCH_NAME == 'main' ? 'prod' : 'dev'}"
         FULL_IMAGE   = "${REGISTRY}/${ORG_NAME}/${DEPLOY_ENV}/${SERVICE_NAME}:${IMAGE_TAG}"
         CONTAINER_NAME = "${DEPLOY_ENV}-${SERVICE_NAME}"
+        // ARCH-014: tune from Grafana per-container graphs. ffmpeg/ffprobe run in-image (child
+        // processes count against this cgroup), so this container does the transcoding: 3 cores max,
+        // low priority (256) so it yields to user-facing services when the box is busy.
+        CPU_LIMIT    = '3.0'
+        CPU_SHARES   = '256'
+        MEM_LIMIT    = '2g'
+        MEM_RESERVE  = '512m'
+        NODE_HEAP_MB = '768'
         // ARCH-007 Phase B toggle (dev): leave xclusively-network after edge networks are in place.
         ARCH007_ISOLATE = 'false'
     }
@@ -172,6 +180,7 @@ pipeline {
                     echo "Test image: $NODE_IMAGE (from Dockerfile)"
                     mkdir -p "$HOME/.npm-ci-cache"
                     docker run --rm --name "$NODE" \
+                        --cpus 2 --memory 2g \
                         -u "$(id -u):$(id -g)" \
                         -e HOME=/tmp -e CI=true \
                         -e JEST_MODE="$MODE" -e JEST_BASE="$BASE" \
@@ -227,6 +236,7 @@ pipeline {
                 sh '''
                     echo "🔒 Scanning working tree for verified secrets (TruffleHog)..."
                     docker run --rm \
+                        --cpus 1 --memory 1g \
                         -v "$WORKSPACE:/repo:ro" \
                         trufflesecurity/trufflehog:latest \
                         filesystem /repo \
@@ -273,6 +283,10 @@ pipeline {
                             --env-file /home/devops/xclusively/${SERVICE_NAME}/.env \
                             -v /home/devops/xclusively/${SERVICE_NAME}/.env:/app/.env \
                             --restart unless-stopped \
+                            --cpus ${CPU_LIMIT} --cpu-shares ${CPU_SHARES} \
+                            --memory ${MEM_LIMIT} --memory-reservation ${MEM_RESERVE} --memory-swap ${MEM_LIMIT} \
+                            --pids-limit 512 \
+                            -e NODE_OPTIONS=--max-old-space-size=${NODE_HEAP_MB} \
                             ${FULL_IMAGE}
                         
                         # ARCH-007 app-tier segmentation — per-call-edge networks, generated from
@@ -293,14 +307,31 @@ pipeline {
                             fi
                         fi
 
-                        # 4. Verification/Health Check
-                        echo "Waiting for health check..."
-                        sleep 10
-                        if docker ps -f name=^/${CONTAINER_NAME}\$ --format '{{.Status}}' | grep -q "Up"; then
+                        # 4. Health-gated verification (ARCH-014): poll the image HEALTHCHECK, max ~90s.
+                        # healthy -> continue | unhealthy / not running / timeout -> logs + exit 1 (post-failure rollback
+                        # restores the -backup container) | none (image without HEALTHCHECK) -> old "Up" check after 10s.
+                        echo "Waiting for container health (max 90s)..."
+                        STATE=starting
+                        i=0
+                        while [ \$i -lt 30 ]; do
+                            RUNNING=\$(docker inspect -f '{{.State.Running}}' ${CONTAINER_NAME} 2>/dev/null || echo false)
+                            STATE=\$(docker inspect -f '{{if .State.Health}}{{.State.Health.Status}}{{else}}none{{end}}' ${CONTAINER_NAME} 2>/dev/null || echo missing)
+                            if [ "\$RUNNING" != "true" ]; then STATE=notrunning; break; fi
+                            if [ "\$STATE" = "healthy" ] || [ "\$STATE" = "unhealthy" ] || [ "\$STATE" = "none" ]; then break; fi
+                            i=\$((i + 1))
+                            sleep 3
+                        done
+                        if [ "\$STATE" = "none" ]; then
+                            echo "Image has no HEALTHCHECK - falling back to the Up check after 10s"
+                            sleep 10
+                            if docker ps -f name=^/${CONTAINER_NAME}\$ --format '{{.Status}}' | grep -q "Up"; then STATE=healthy; else STATE=notrunning; fi
+                        fi
+                        if [ "\$STATE" = "healthy" ]; then
                             echo "✅ New container is healthy. Removing backup."
                             docker rm -f ${CONTAINER_NAME}-backup || true
                         else
-                            echo "❌ New container failed! Triggering rollback..."
+                            echo "❌ New container failed (state: \$STATE)! Triggering rollback..."
+                            docker logs --tail 50 ${CONTAINER_NAME} || true
                             exit 1
                         fi
                     """
