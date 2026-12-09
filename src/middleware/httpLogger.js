@@ -10,6 +10,8 @@ const logger = require('../config/logger');
 module.exports = function httpLogger(req, res, next) {
   const start = process.hrtime.bigint();
   res.on('finish', () => {
+    // ARCH-014: Docker HEALTHCHECK hits /health every 30s - only log it when it fails.
+    if (req.path === '/health' && res.statusCode < 400) return;
     const durationMs = Math.round(Number(process.hrtime.bigint() - start) / 1e6);
     logger.info('http', {
       method: req.method,

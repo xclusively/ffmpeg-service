@@ -19,4 +19,10 @@ COPY src/ ./src/
 
 EXPOSE 8567
 
+# ARCH-014: liveness probe (node only - no curl/wget in the image). Hits the cheap /health route;
+# the port follows the container's PORT env (falls back to the service default). Docker never
+# restarts on unhealthy by itself: the deploy gate and the host watcher act on this status.
+HEALTHCHECK --interval=30s --timeout=5s --start-period=40s --retries=3 \
+  CMD node -e "fetch('http://127.0.0.1:'+(process.env.PORT||8567)+'/health').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"
+
 CMD ["node", "index.js"]
