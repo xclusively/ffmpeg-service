@@ -1,0 +1,3 @@
+# Force LF in the repo so `prettier --check` (endOfLine: lf) passes in CI whatever the
+# committer's OS / core.autocrlf setting.
+* text=auto eol=lf
