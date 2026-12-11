@@ -1,3 +1,17 @@
+# Dependabot: ONE pull request per week, into `dev` only, minor + patch updates only.
+#
+# - target-branch 'dev': version-update PRs never target main.
+#   NOTE: Dependabot *security* updates ignore target-branch and always open against the default
+#   branch (main). Turn them off in Settings -> Code security -> "Dependabot security updates"
+#   (keep "Dependabot alerts" on); fixes then arrive through this weekly PR into dev.
+# - Majors are ignored: they need a human migration (eslint 9->10, ioredis 5->6, ...) and were
+#   what broke the Lint / Format check. Upgrade majors by hand on a normal feature branch.
+# - prettier is held to patch releases: prettier minors reformat code, which fails
+#   `prettier --check` in CI. Bump it by hand together with `npm run format`.
+# - Everything lands in a single group, so there is at most ONE Dependabot branch per repo; it is
+#   updated in place, not duplicated.
+# - No github-actions updater: workflows pin floating major tags (actions/checkout@vN), which
+#   already pick up minor/patch fixes, so it would only ever propose majors.
 version: 2
 updates:
   - package-ecosystem: 'npm'
@@ -5,18 +19,22 @@ updates:
     target-branch: 'dev'
     schedule:
       interval: 'weekly'
-    open-pull-requests-limit: 10
+      day: 'monday'
+      time: '06:00'
+      timezone: 'Asia/Kolkata'
+    open-pull-requests-limit: 1
+    commit-message:
+      prefix: 'chore(deps)'
+    ignore:
+      - dependency-name: '*'
+        update-types: ['version-update:semver-major']
+      - dependency-name: 'prettier'
+        update-types: ['version-update:semver-minor']
     groups:
-      npm-dependencies:
+      npm-minor-patch:
+        applies-to: version-updates
         patterns:
           - '*'
-  - package-ecosystem: 'github-actions'
-    directory: '/'
-    target-branch: 'dev'
-    schedule:
-      interval: 'weekly'
-    open-pull-requests-limit: 10
-    groups:
-      github-actions:
-        patterns:
-          - '*'
+        update-types:
+          - 'minor'
+          - 'patch'

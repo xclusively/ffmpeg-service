@@ -1,0 +1,38 @@
+name: Dependabot Branch Cleanup
+
+# Deletes a Dependabot branch (dependabot/*) once its PR into dev is merged or closed.
+# Only Dependabot's own branches are touched: personal / feature branches are NEVER deleted,
+# so the repo-wide "Automatically delete head branches" setting can stay OFF.
+# pull_request_target runs from the base branch with a write token, even when Dependabot is the
+# actor. It never checks out PR code, so it is safe.
+on:
+  pull_request_target:
+    types: [closed]
+    branches: ['dev']
+
+permissions:
+  contents: write
+
+jobs:
+  delete-branch:
+    name: Delete Dependabot branch
+    if: >-
+      startsWith(github.event.pull_request.head.ref, 'dependabot/') &&
+      github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-latest
+    steps:
+      - name: Delete branch
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          BRANCH: ${{ github.event.pull_request.head.ref }}
+        run: |
+          case "$BRANCH" in
+            dependabot/*) ;;
+            *) echo "Refusing to delete non-Dependabot branch: $BRANCH"; exit 0 ;;
+          esac
+          if gh api -X DELETE "repos/$REPO/git/refs/heads/$BRANCH"; then
+            echo "Deleted $BRANCH"
+          else
+            echo "Branch $BRANCH already gone (Dependabot may have deleted it)."
+          fi

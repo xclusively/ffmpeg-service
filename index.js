@@ -22,6 +22,8 @@ require('./infisical-loader')
     const logger = require('./src/config/logger');
 
     const app = express();
+    // Sonar S5689: don't announce the framework (Express adds `X-Powered-By: Express` by default).
+    app.disable('x-powered-by');
     // ARCH-009: correlation id — mount FIRST so every log line + downstream hop shares one id.
     app.use(require('./src/middleware/requestId'));
     // ARCH-007 D12: x-user-id/x-admin-id are only honoured from verified internal callers.
