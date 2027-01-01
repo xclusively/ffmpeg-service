@@ -98,6 +98,10 @@ pipeline {
         nodejs 'node-25'
     }
     
+    options {
+        buildDiscarder(logRotator(numToKeepStr: '20'))
+    }
+    
     environment {
         REGISTRY     = 'ghcr.io'
         ORG_NAME     = 'xclusively'
@@ -116,6 +120,11 @@ pipeline {
         NODE_HEAP_MB = '768'
         // ARCH-007 Phase B toggle (dev): leave xclusively-network after edge networks are in place.
         ARCH007_ISOLATE = 'false'
+        // Host disk housekeeping. GHCR keeps every version, so keep only current + previous image here.
+        BUILD_CACHE_MAX = '20GB'
+        KEEP_IMAGES  = '2'
+        LOG_MAX_SIZE = '20m'
+        LOG_MAX_FILE = '3'
     }
     
     stages {
@@ -223,7 +232,7 @@ pipeline {
                     }
                     sh '''
                         TAG=$(printf '%s' "$BUILD_TAG" | tr '[:upper:]' '[:lower:]' | sed 's/[^a-z0-9_.-]/-/g' | tail -c 41)
-                        docker rm -f "ci-node-$TAG" >/dev/null 2>&1 || true
+                        docker rm -fv "ci-node-$TAG" >/dev/null 2>&1 || true
                     '''
                 }
             }
@@ -286,6 +295,7 @@ pipeline {
                             --cpus ${CPU_LIMIT} --cpu-shares ${CPU_SHARES} \
                             --memory ${MEM_LIMIT} --memory-reservation ${MEM_RESERVE} --memory-swap ${MEM_LIMIT} \
                             --pids-limit 512 \
+                            --log-driver json-file --log-opt max-size=${LOG_MAX_SIZE} --log-opt max-file=${LOG_MAX_FILE} \
                             -e NODE_OPTIONS=--max-old-space-size=${NODE_HEAP_MB} \
                             ${FULL_IMAGE}
                         
@@ -388,19 +398,67 @@ pipeline {
         }
         
         always {
+            // Host disk cleanup, PR builds included (they create build cache too). Never fails the build.
+            // Deliberately NO `docker volume prune`, `docker system prune` or `docker image prune -a`:
+            // they could delete the data volume of a stopped container, or an image another job is about to use.
             script {
-                if (env.CHANGE_ID) {
-                    echo 'PR build: skipping image cleanup'
-                    return
-                }
                 try {
-                    sh """
-                        echo "Cleaning up dangling images..."
-                        docker image prune -f --filter 'dangling=true' || true
-                        
-                        # Keep only the 3 most recent images of this service
-                        docker images ${REGISTRY}/${ORG_NAME}/${DEPLOY_ENV}/${SERVICE_NAME} -q | tail -n +4 | xargs -r docker rmi -f || true
-                    """
+                    timeout(time: 10, unit: 'MINUTES') {
+                        sh '''
+                            set +e
+                            # npm ci reinstalls it on every run; .jest-cache stays.
+                            [ -n "$WORKSPACE" ] && rm -rf "$WORKSPACE/node_modules"
+
+                            # Host-wide lock: parallel jobs never prune at the same time.
+                            # Probe first: a failed redirect on `exec` would end the shell.
+                            LOCK=/tmp/xce-docker-cleanup.lock
+                            if ! (: >>"$LOCK") 2>/dev/null; then
+                                echo "Cannot open $LOCK - skipping Docker cleanup"
+                                exit 0
+                            fi
+                            exec 9>"$LOCK"
+                            flock -n 9 || { echo "Another job is cleaning up (or no flock) - skipping"; exit 0; }
+
+                            # Leftovers of KILLED builds only, older than 2h (test stages time out at 25 min).
+                            CUTOFF=$(( $(date +%s) - 7200 ))
+                            older_than_2h() {
+                                [ -n "$1" ] || return 1
+                                ts=$(date -d "$1" +%s 2>/dev/null) || return 1
+                                # <= 0 is Docker's zero time (unknown): treat as NOT old.
+                                [ "$ts" -gt 0 ] && [ "$ts" -lt "$CUTOFF" ]
+                            }
+                            for c in $(docker ps -aq --filter 'name=^/ci-pg-' --filter 'name=^/ci-node-' --filter 'name=^/e2e-[0-9a-f]+-'); do
+                                created=$(docker inspect -f '{{json .Created}}' "$c" | tr -d '"')
+                                older_than_2h "$created" && docker rm -fv "$c"
+                            done
+                            for n in $(docker network ls --format '{{.Name}}' | grep -E '^(ci-net-|e2e-[0-9a-f]+-net$)'); do
+                                created=$(docker network inspect -f '{{json .Created}}' "$n" | tr -d '"')
+                                older_than_2h "$created" && docker network rm "$n"
+                            done
+                            # LastTagTime, not Created: a fully cached build keeps an old Created while in use.
+                            for img in $(docker images cross-service --format '{{.Repository}}:{{.Tag}}'); do
+                                tagged=$(docker image inspect -f '{{json .Metadata.LastTagTime}}' "$img" | tr -d '"')
+                                older_than_2h "$tagged" && docker rmi "$img"
+                            done
+
+                            docker image prune -f --filter dangling=true
+
+                            # Keep the newest $KEEP_IMAGES tags of this service. No -f on purpose: this runs BEFORE
+                            # post.failure, so the stopped -backup container still needs its image for rollback.
+                            docker images "$REGISTRY/$ORG_NAME/$DEPLOY_ENV/$SERVICE_NAME" --format '{{.Repository}}:{{.Tag}}' |
+                                grep -v '<none>' | tail -n +$((KEEP_IMAGES + 1)) | xargs -r -n1 docker rmi
+
+                            # Size cap (recent cache is the bulk, so no age filter). Shared builder: caps all services.
+                            if docker builder prune --help 2>&1 | grep -q 'max-used-space'; then
+                                docker builder prune -af --max-used-space "$BUILD_CACHE_MAX" | tail -n 1
+                            else
+                                docker builder prune -af --keep-storage "$BUILD_CACHE_MAX" | tail -n 1
+                            fi
+
+                            docker system df
+                            exit 0
+                        '''
+                    }
                 } catch (Exception e) {
                     echo "Cleanup warning: ${e.message}"
                 }
